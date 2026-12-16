@@ -1,0 +1,6 @@
+{
+  "name": "ElectroMart",
+  "description": "ElectroMart — Full-stack electronics store with 54+ unique products across 12 categories, dynamic filtering, cart, checkout, order tracking, and admin management.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
