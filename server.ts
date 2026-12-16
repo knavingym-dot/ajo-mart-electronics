@@ -5,7 +5,7 @@ import express, { type Request, type Response } from 'express';
 import { and, asc, desc, eq, inArray, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { ELECTROMART_PRODUCTS, type SeedProductInput } from './src/data/catalogSeed.ts';
-import { db } from './src/db/index.ts';
+import { db, isDatabaseConfigured } from './src/db/index.ts';
 import {
   cartItems,
   coupons,
@@ -15,7 +15,7 @@ import {
   reviews,
   users,
 } from './src/db/schema.ts';
-import { ensureCatalogSeeded } from './src/db/seed.ts';
+import { ensureCatalogSeeded, ensureSchemaReady } from './src/db/seed.ts';
 import {
   clearSessionCookie,
   hashPassword,
@@ -37,6 +37,31 @@ const PORT = Number(process.env['PORT'] || 3000);
 
 app.set('trust proxy', 1);
 app.use(express.json({ limit: '1mb' }));
+
+// Ensure database availability & schema readiness before API database handlers run
+app.use('/api', async (req, res, next) => {
+  if (req.path.startsWith('/assets/')) {
+    next();
+    return;
+  }
+  if (!isDatabaseConfigured()) {
+    res.status(503).json({
+      error: 'Database is not configured on this deployment.',
+      code: 'DB_UNAVAILABLE',
+    });
+    return;
+  }
+  try {
+    await ensureSchemaReady();
+    next();
+  } catch (error) {
+    console.error('Database initialization error:', error);
+    res.status(503).json({
+      error: 'Database service is currently unavailable.',
+      code: 'DB_UNAVAILABLE',
+    });
+  }
+});
 
 const ORDER_STAGES = [
   'Placed',
@@ -1816,4 +1841,9 @@ async function startServer() {
   });
 }
 
-startServer();
+const isVercelRuntime = Boolean(process.env['VERCEL']);
+if (!isVercelRuntime) {
+  startServer();
+}
+
+export default app;

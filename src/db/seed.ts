@@ -3,8 +3,147 @@ import { db } from './index.ts';
 import { coupons, products, reviews } from './schema.ts';
 import { ELECTROMART_PRODUCTS } from '../data/catalogSeed.ts';
 
+let schemaDone = false;
+let schemaPromise: Promise<void> | null = null;
 let seedDone = false;
 let seedPromise: Promise<void> | null = null;
+
+async function createTablesIfNeeded(): Promise<void> {
+  const existingCheck = await db.execute(sql`
+    SELECT to_regclass('public.users')::text AS users_tbl,
+           to_regclass('public.products')::text AS products_tbl;
+  `);
+  const row = existingCheck.rows[0] as
+    | { users_tbl?: string | null; products_tbl?: string | null }
+    | undefined;
+  if (row?.users_tbl && row?.products_tbl) {
+    schemaDone = true;
+    return;
+  }
+
+  await db.execute(sql`
+    CREATE TABLE IF NOT EXISTS users (
+      id SERIAL PRIMARY KEY,
+      uid TEXT UNIQUE,
+      email TEXT NOT NULL UNIQUE,
+      name TEXT NOT NULL,
+      password_hash TEXT,
+      role TEXT NOT NULL DEFAULT 'User',
+      token_version INTEGER NOT NULL DEFAULT 1,
+      created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMP NOT NULL DEFAULT NOW()
+    );
+  `);
+  await db.execute(sql`
+    CREATE TABLE IF NOT EXISTS products (
+      id SERIAL PRIMARY KEY,
+      slug TEXT NOT NULL UNIQUE,
+      model_number TEXT NOT NULL UNIQUE,
+      title TEXT NOT NULL,
+      brand TEXT NOT NULL,
+      category TEXT NOT NULL,
+      sub_category TEXT NOT NULL,
+      description TEXT NOT NULL,
+      mrp_price_cents INTEGER NOT NULL,
+      selling_price_cents INTEGER NOT NULL,
+      discount_percent INTEGER NOT NULL DEFAULT 0,
+      rating DOUBLE PRECISION NOT NULL DEFAULT 4.5,
+      review_count INTEGER NOT NULL DEFAULT 0,
+      stock_quantity INTEGER NOT NULL DEFAULT 0,
+      warranty_info TEXT NOT NULL,
+      key_specs JSONB NOT NULL,
+      image_url TEXT NOT NULL,
+      gallery_images JSONB NOT NULL,
+      featured BOOLEAN NOT NULL DEFAULT FALSE,
+      created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMP NOT NULL DEFAULT NOW()
+    );
+  `);
+  await db.execute(sql`
+    CREATE TABLE IF NOT EXISTS cart_items (
+      id SERIAL PRIMARY KEY,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      product_id INTEGER NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+      quantity INTEGER NOT NULL DEFAULT 1,
+      updated_at TIMESTAMP NOT NULL DEFAULT NOW(),
+      UNIQUE(user_id, product_id)
+    );
+  `);
+  await db.execute(sql`
+    CREATE TABLE IF NOT EXISTS coupons (
+      id SERIAL PRIMARY KEY,
+      code TEXT NOT NULL UNIQUE,
+      discount_type TEXT NOT NULL,
+      discount_value INTEGER NOT NULL,
+      min_order_cents INTEGER NOT NULL DEFAULT 0,
+      active BOOLEAN NOT NULL DEFAULT TRUE
+    );
+  `);
+  await db.execute(sql`
+    CREATE TABLE IF NOT EXISTS orders (
+      id SERIAL PRIMARY KEY,
+      order_number TEXT NOT NULL UNIQUE,
+      user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      customer_name TEXT NOT NULL,
+      customer_email TEXT NOT NULL,
+      customer_phone TEXT NOT NULL,
+      shipping_address TEXT NOT NULL,
+      shipping_city TEXT NOT NULL,
+      shipping_state TEXT NOT NULL,
+      shipping_pincode TEXT NOT NULL,
+      payment_method TEXT NOT NULL,
+      payment_status TEXT NOT NULL DEFAULT 'Paid',
+      coupon_code TEXT,
+      mrp_total_cents INTEGER NOT NULL,
+      discount_total_cents INTEGER NOT NULL,
+      coupon_discount_cents INTEGER NOT NULL DEFAULT 0,
+      shipping_cents INTEGER NOT NULL DEFAULT 0,
+      total_cents INTEGER NOT NULL,
+      status TEXT NOT NULL DEFAULT 'Placed',
+      created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMP NOT NULL DEFAULT NOW()
+    );
+  `);
+  await db.execute(sql`
+    CREATE TABLE IF NOT EXISTS order_items (
+      id SERIAL PRIMARY KEY,
+      order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+      product_id INTEGER REFERENCES products(id) ON DELETE SET NULL,
+      product_title TEXT NOT NULL,
+      model_number TEXT NOT NULL,
+      brand TEXT NOT NULL,
+      product_image TEXT NOT NULL,
+      unit_price_cents INTEGER NOT NULL,
+      mrp_price_cents INTEGER NOT NULL,
+      quantity INTEGER NOT NULL
+    );
+  `);
+  await db.execute(sql`
+    CREATE TABLE IF NOT EXISTS reviews (
+      id SERIAL PRIMARY KEY,
+      product_id INTEGER NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+      user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      author_name TEXT NOT NULL,
+      rating INTEGER NOT NULL,
+      title TEXT NOT NULL,
+      comment TEXT NOT NULL,
+      verified_purchase BOOLEAN NOT NULL DEFAULT TRUE,
+      created_at TIMESTAMP NOT NULL DEFAULT NOW()
+    );
+  `);
+  schemaDone = true;
+}
+
+export async function ensureSchemaReady(): Promise<void> {
+  if (schemaDone) return;
+  if (!schemaPromise) {
+    schemaPromise = createTablesIfNeeded().catch((err) => {
+      schemaPromise = null;
+      throw err;
+    });
+  }
+  await schemaPromise;
+}
 
 const INITIAL_REVIEWS: Array<{
   slug: string;

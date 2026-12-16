@@ -71,7 +71,7 @@ async function resolveUserFromCookieOrBearer(req: Request): Promise<Authenticate
   }
 
   // 2. Fallback: Firebase ID token (ready for future OAuth integration if needed)
-  if (bearerToken) {
+  if (bearerToken && adminAuth) {
     const decoded = await adminAuth.verifyIdToken(bearerToken);
     const email = (decoded.email ?? '').toLowerCase();
     if (!email) return null;

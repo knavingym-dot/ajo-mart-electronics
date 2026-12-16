@@ -13,20 +13,25 @@ import type {
   ProductReview,
   UserRole,
 } from '../types.ts';
+import { ApiError } from './apiError.ts';
 
-export class ApiError extends Error {
-  status: number;
-  field?: string | null;
+export { ApiError };
 
-  constructor(message: string, status: number, field?: string | null) {
-    super(message);
-    this.name = 'ApiError';
-    this.status = status;
-    this.field = field;
-  }
+let useLocalFallback = false;
+
+async function getFallback() {
+  return import('./localFallbackStore.ts');
 }
 
-async function requestJson<T>(url: string, options: RequestInit = {}): Promise<T> {
+async function requestJson<T>(
+  url: string,
+  options: RequestInit = {},
+  fallback?: () => Promise<T>,
+): Promise<T> {
+  if (useLocalFallback && fallback) {
+    return fallback();
+  }
+
   const method = (options.method || 'GET').toUpperCase();
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
@@ -37,26 +42,55 @@ async function requestJson<T>(url: string, options: RequestInit = {}): Promise<T
     headers['X-Requested-With'] = 'XMLHttpRequest';
   }
 
-  const response = await fetch(url, {
-    credentials: 'include',
-    ...options,
-    headers,
-  });
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      credentials: 'include',
+      ...options,
+      headers,
+    });
+  } catch {
+    if (fallback) {
+      useLocalFallback = true;
+      return fallback();
+    }
+    throw new ApiError('Network error. Please check your internet connection and try again.', 0);
+  }
 
-  const data = (await response.json().catch(() => ({}))) as {
-    error?: string;
-    field?: string | null;
-  };
+  const contentType = response.headers.get('content-type') || '';
+  const isJson = contentType.includes('application/json');
+  const data = isJson
+    ? ((await response.json().catch(() => null)) as {
+        error?: string;
+        field?: string | null;
+        code?: string;
+      } | null)
+    : null;
+
+  const isInfraMissing =
+    data?.code === 'DB_UNAVAILABLE' ||
+    (!isJson &&
+      (response.ok ||
+        response.status === 404 ||
+        response.status === 405 ||
+        response.status === 501 ||
+        response.status === 502 ||
+        response.status === 503));
+
+  if (isInfraMissing && fallback) {
+    useLocalFallback = true;
+    return fallback();
+  }
 
   if (!response.ok) {
     throw new ApiError(
-      data.error || 'Something went wrong. Please try again.',
+      data?.error || `Request failed (HTTP ${response.status}). Please try again.`,
       response.status,
-      data.field ?? null,
+      data?.field ?? null,
     );
   }
 
-  return data as T;
+  return (data ?? {}) as T;
 }
 
 // ==========================================
@@ -64,7 +98,9 @@ async function requestJson<T>(url: string, options: RequestInit = {}): Promise<T
 // ==========================================
 
 export function getCurrentUser(): Promise<{ user: AuthUser }> {
-  return requestJson<{ user: AuthUser }>('/api/auth/me');
+  return requestJson<{ user: AuthUser }>('/api/auth/me', {}, async () =>
+    (await getFallback()).localGetCurrentUser(),
+  );
 }
 
 export function signUpUser(payload: {
@@ -73,24 +109,34 @@ export function signUpUser(payload: {
   password: string;
   confirmPassword: string;
 }): Promise<{ message: string; user: AuthUser }> {
-  return requestJson('/api/auth/signup', {
-    method: 'POST',
-    body: JSON.stringify(payload),
-  });
+  return requestJson(
+    '/api/auth/signup',
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
+    async () => (await getFallback()).localSignUpUser(payload),
+  );
 }
 
 export function logInUser(payload: {
   email: string;
   password: string;
 }): Promise<{ message: string; user: AuthUser }> {
-  return requestJson('/api/auth/login', {
-    method: 'POST',
-    body: JSON.stringify(payload),
-  });
+  return requestJson(
+    '/api/auth/login',
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
+    async () => (await getFallback()).localLogInUser(payload),
+  );
 }
 
 export function logOutUser(): Promise<{ message: string }> {
-  return requestJson('/api/auth/logout', { method: 'POST' });
+  return requestJson('/api/auth/logout', { method: 'POST' }, async () =>
+    (await getFallback()).localLogOutUser(),
+  );
 }
 
 export function requestOtpCode(email: string): Promise<{
@@ -98,10 +144,14 @@ export function requestOtpCode(email: string): Promise<{
   previewCode: string;
   expiresInSeconds: number;
 }> {
-  return requestJson('/api/auth/otp/request', {
-    method: 'POST',
-    body: JSON.stringify({ email }),
-  });
+  return requestJson(
+    '/api/auth/otp/request',
+    {
+      method: 'POST',
+      body: JSON.stringify({ email }),
+    },
+    async () => (await getFallback()).localRequestOtpCode(email),
+  );
 }
 
 export function verifyOtpCode(payload: {
@@ -109,27 +159,37 @@ export function verifyOtpCode(payload: {
   otp: string;
   name?: string;
 }): Promise<{ message: string; user: AuthUser }> {
-  return requestJson('/api/auth/otp/verify', {
-    method: 'POST',
-    body: JSON.stringify(payload),
-  });
+  return requestJson(
+    '/api/auth/otp/verify',
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
+    async () => (await getFallback()).localVerifyOtpCode(payload),
+  );
 }
 
 export function getAdminStatus(): Promise<{
   hasAdmin: boolean;
   passcodeConfigured: boolean;
 }> {
-  return requestJson('/api/auth/admin-status');
+  return requestJson('/api/auth/admin-status', {}, async () =>
+    (await getFallback()).localGetAdminStatus(),
+  );
 }
 
 export function claimAdminRole(passcode?: string): Promise<{
   message: string;
   user: AuthUser;
 }> {
-  return requestJson('/api/auth/claim-admin', {
-    method: 'POST',
-    body: JSON.stringify({ passcode: passcode || '' }),
-  });
+  return requestJson(
+    '/api/auth/claim-admin',
+    {
+      method: 'POST',
+      body: JSON.stringify({ passcode: passcode || '' }),
+    },
+    async () => (await getFallback()).localClaimAdminRole(),
+  );
 }
 
 // ==========================================
@@ -180,21 +240,33 @@ export function fetchCatalog(params: CatalogQueryParams = {}): Promise<CatalogRe
     q.set('sort', params.sort);
   }
   const qs = q.toString();
-  return requestJson<CatalogResponse>(`/api/products${qs ? `?${qs}` : ''}`);
+  return requestJson<CatalogResponse>(
+    `/api/products${qs ? `?${qs}` : ''}`,
+    {},
+    async () => (await getFallback()).localFetchCatalog(params),
+  );
 }
 
 export function fetchProductDetail(slugOrId: string | number): Promise<ProductDetailResponse> {
-  return requestJson<ProductDetailResponse>(`/api/products/${encodeURIComponent(String(slugOrId))}`);
+  return requestJson<ProductDetailResponse>(
+    `/api/products/${encodeURIComponent(String(slugOrId))}`,
+    {},
+    async () => (await getFallback()).localFetchProductDetail(slugOrId),
+  );
 }
 
 export function postProductReview(
   productId: number,
   payload: { rating: number; title: string; comment: string },
 ): Promise<{ review: ProductReview; rating: number; reviewCount: number }> {
-  return requestJson(`/api/products/${productId}/reviews`, {
-    method: 'POST',
-    body: JSON.stringify(payload),
-  });
+  return requestJson(
+    `/api/products/${productId}/reviews`,
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
+    async () => (await getFallback()).localPostProductReview(productId, payload),
+  );
 }
 
 // ==========================================
@@ -202,47 +274,69 @@ export function postProductReview(
 // ==========================================
 
 export function fetchCart(): Promise<CartSummary> {
-  return requestJson<CartSummary>('/api/cart');
+  return requestJson<CartSummary>('/api/cart', {}, async () =>
+    (await getFallback()).localFetchCart(),
+  );
 }
 
 export function syncCart(
   items: Array<{ productId: number; quantity: number }>,
   mode: 'merge' | 'replace' = 'merge',
 ): Promise<CartSummary> {
-  return requestJson<CartSummary>('/api/cart', {
-    method: 'PUT',
-    body: JSON.stringify({ items, mode }),
-  });
+  return requestJson<CartSummary>(
+    '/api/cart',
+    {
+      method: 'PUT',
+      body: JSON.stringify({ items, mode }),
+    },
+    async () => (await getFallback()).localSyncCart(items, mode),
+  );
 }
 
 export function addCartItem(productId: number, quantity = 1): Promise<CartSummary> {
-  return requestJson<CartSummary>('/api/cart/items', {
-    method: 'POST',
-    body: JSON.stringify({ productId, quantity }),
-  });
+  return requestJson<CartSummary>(
+    '/api/cart/items',
+    {
+      method: 'POST',
+      body: JSON.stringify({ productId, quantity }),
+    },
+    async () => (await getFallback()).localAddCartItem(productId, quantity),
+  );
 }
 
 export function updateCartItemQty(productId: number, quantity: number): Promise<CartSummary> {
-  return requestJson<CartSummary>(`/api/cart/items/${productId}`, {
-    method: 'PATCH',
-    body: JSON.stringify({ quantity }),
-  });
+  return requestJson<CartSummary>(
+    `/api/cart/items/${productId}`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify({ quantity }),
+    },
+    async () => (await getFallback()).localUpdateCartItemQty(productId, quantity),
+  );
 }
 
 export function removeCartItem(productId: number): Promise<CartSummary> {
-  return requestJson<CartSummary>(`/api/cart/items/${productId}`, {
-    method: 'DELETE',
-  });
+  return requestJson<CartSummary>(
+    `/api/cart/items/${productId}`,
+    {
+      method: 'DELETE',
+    },
+    async () => (await getFallback()).localRemoveCartItem(productId),
+  );
 }
 
 export function validateCoupon(
   code: string,
   subtotalCents: number,
 ): Promise<CouponValidationResponse> {
-  return requestJson<CouponValidationResponse>('/api/coupons/validate', {
-    method: 'POST',
-    body: JSON.stringify({ code, subtotalCents }),
-  });
+  return requestJson<CouponValidationResponse>(
+    '/api/coupons/validate',
+    {
+      method: 'POST',
+      body: JSON.stringify({ code, subtotalCents }),
+    },
+    async () => (await getFallback()).localValidateCoupon(code, subtotalCents),
+  );
 }
 
 // ==========================================
@@ -261,14 +355,20 @@ export function placeOrder(payload: {
   couponCode?: string | null;
   items: Array<{ productId: number; quantity: number }>;
 }): Promise<{ order: Order }> {
-  return requestJson<{ order: Order }>('/api/orders', {
-    method: 'POST',
-    body: JSON.stringify(payload),
-  });
+  return requestJson<{ order: Order }>(
+    '/api/orders',
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
+    async () => (await getFallback()).localPlaceOrder(payload),
+  );
 }
 
 export function fetchMyOrders(): Promise<{ orders: Order[] }> {
-  return requestJson<{ orders: Order[] }>('/api/orders');
+  return requestJson<{ orders: Order[] }>('/api/orders', {}, async () =>
+    (await getFallback()).localFetchMyOrders(),
+  );
 }
 
 export function lookupGuestOrder(
@@ -276,7 +376,11 @@ export function lookupGuestOrder(
   email: string,
 ): Promise<{ order: Order }> {
   const q = new URLSearchParams({ orderNumber, email });
-  return requestJson<{ order: Order }>(`/api/orders/lookup?${q.toString()}`);
+  return requestJson<{ order: Order }>(
+    `/api/orders/lookup?${q.toString()}`,
+    {},
+    async () => (await getFallback()).localLookupGuestOrder(orderNumber, email),
+  );
 }
 
 // ==========================================
@@ -284,7 +388,9 @@ export function lookupGuestOrder(
 // ==========================================
 
 export function fetchAdminMeta(): Promise<AdminMetaResponse> {
-  return requestJson<AdminMetaResponse>('/api/admin/meta');
+  return requestJson<AdminMetaResponse>('/api/admin/meta', {}, async () =>
+    (await getFallback()).localFetchAdminMeta(),
+  );
 }
 
 export function adminCreateProduct(payload: {
@@ -302,10 +408,14 @@ export function adminCreateProduct(payload: {
   imageUrl?: string;
   featured: boolean;
 }): Promise<{ product: Product }> {
-  return requestJson('/api/admin/products', {
-    method: 'POST',
-    body: JSON.stringify(payload),
-  });
+  return requestJson(
+    '/api/admin/products',
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
+    async () => (await getFallback()).localAdminCreateProduct(payload),
+  );
 }
 
 export function adminUpdateProduct(
@@ -325,50 +435,74 @@ export function adminUpdateProduct(
     featured: boolean;
   }>,
 ): Promise<{ product: Product }> {
-  return requestJson(`/api/admin/products/${id}`, {
-    method: 'PATCH',
-    body: JSON.stringify(payload),
-  });
+  return requestJson(
+    `/api/admin/products/${id}`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    },
+    async () => (await getFallback()).localAdminUpdateProduct(id, payload),
+  );
 }
 
 export function adminDeleteProduct(id: number): Promise<{ deletedId: number }> {
-  return requestJson(`/api/admin/products/${id}`, { method: 'DELETE' });
+  return requestJson(
+    `/api/admin/products/${id}`,
+    { method: 'DELETE' },
+    async () => (await getFallback()).localAdminDeleteProduct(id),
+  );
 }
 
 export function adminFetchOrders(): Promise<{ orders: Order[] }> {
-  return requestJson('/api/admin/orders');
+  return requestJson('/api/admin/orders', {}, async () =>
+    (await getFallback()).localAdminFetchOrders(),
+  );
 }
 
 export function adminUpdateOrderStatus(
   id: number,
   status: OrderStage,
 ): Promise<{ order: Order }> {
-  return requestJson(`/api/admin/orders/${id}/status`, {
-    method: 'PATCH',
-    body: JSON.stringify({ status }),
-  });
+  return requestJson(
+    `/api/admin/orders/${id}/status`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify({ status }),
+    },
+    async () => (await getFallback()).localAdminUpdateOrderStatus(id, status),
+  );
 }
 
 export function adminUpdateOrderPayment(
   id: number,
   paymentStatus: PaymentStatus,
 ): Promise<{ order: Order }> {
-  return requestJson(`/api/admin/orders/${id}/payment`, {
-    method: 'PATCH',
-    body: JSON.stringify({ paymentStatus }),
-  });
+  return requestJson(
+    `/api/admin/orders/${id}/payment`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify({ paymentStatus }),
+    },
+    async () => (await getFallback()).localAdminUpdateOrderPayment(id, paymentStatus),
+  );
 }
 
 export function adminFetchUsers(): Promise<{ users: AuthUser[] }> {
-  return requestJson('/api/admin/users');
+  return requestJson('/api/admin/users', {}, async () =>
+    (await getFallback()).localAdminFetchUsers(),
+  );
 }
 
 export function adminUpdateUserRole(
   id: number,
   role: UserRole,
 ): Promise<{ user: AuthUser }> {
-  return requestJson(`/api/admin/users/${id}/role`, {
-    method: 'PATCH',
-    body: JSON.stringify({ role }),
-  });
+  return requestJson(
+    `/api/admin/users/${id}/role`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify({ role }),
+    },
+    async () => (await getFallback()).localAdminUpdateUserRole(id, role),
+  );
 }
