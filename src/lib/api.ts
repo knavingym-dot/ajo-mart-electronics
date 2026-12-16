@@ -73,9 +73,7 @@ async function requestJson<T>(
       (response.ok ||
         response.status === 404 ||
         response.status === 405 ||
-        response.status === 501 ||
-        response.status === 502 ||
-        response.status === 503));
+        response.status >= 500));
 
   if (isInfraMissing && fallback) {
     useLocalFallback = true;
